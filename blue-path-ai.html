@@ -39,7 +39,8 @@ button{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:1
 <script>
 (function(){
 var cv=document.getElementById('cv'),ctx=cv.getContext('2d'),msg=document.getElementById('msg');
-var vid=document.createElement('video');vid.playsInline=true;vid.muted=true;
+var vid=document.createElement('video');vid.setAttribute('playsinline','');vid.setAttribute('autoplay','');vid.playsInline=true;vid.muted=true;
+vid.style.cssText='position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none';document.body.appendChild(vid);
 var sm=document.createElement('canvas'),W=80,H=60;sm.width=W;sm.height=H;
 var sctx=sm.getContext('2d',{willReadFrequently:true});
 var facing='environment',stream=null,ref=null,tx=0.5,th=0.5,model=null,preds=[],started=false;
@@ -56,10 +57,18 @@ function detectLoop(){
     model.detect(vid,12,0.4).then(function(p){preds=p;requestAnimationFrame(detectLoop)}).catch(function(){setTimeout(detectLoop,500)});
   }else setTimeout(detectLoop,200);
 }
+var starting=false;
+function getCam(){
+  return navigator.mediaDevices.getUserMedia({video:{facingMode:facing},audio:false}).catch(function(){return navigator.mediaDevices.getUserMedia({video:true,audio:false})});
+}
+function playVid(n){
+  return vid.play().catch(function(e){if(n>0)return new Promise(function(r){setTimeout(r,400)}).then(function(){return playVid(n-1)});throw e});
+}
 function start(){
+  if(starting)return;starting=true;setTimeout(function(){starting=false},1500);
   if(stream)stream.getTracks().forEach(function(t){t.stop()});
-  navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:960}},audio:false}).then(function(s){
-    stream=s;vid.srcObject=s;return vid.play();
+  getCam().then(function(s){
+    stream=s;vid.srcObject=s;return playVid(3);
   }).then(function(){
     document.getElementById('start').hidden=true;document.getElementById('ui').hidden=false;ref=null;
     if(!started){started=true;loadModel();requestAnimationFrame(loop)}
