@@ -29,8 +29,6 @@ button.sub{background:#444}
 #start p{font-size:13px;opacity:.75;max-width:340px;line-height:1.6;margin:0}
 #start h1{margin:0;font-size:22px}
 </style>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.21.0/dist/tf.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
 </head>
 <body>
 <canvas id="cv"></canvas>
@@ -43,6 +41,7 @@ button.sub{background:#444}
 <div id="ai"></div>
 <div id="ui" hidden>
   <label>色解析の感度（AI未使用時）<input id="sens" type="range" min="10" max="80" value="65"></label>
+  <label style="flex:none;flex-direction:row;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="obj">物体の検出（重い）</label>
   <button id="endnav" class="sub" hidden>ナビ終了</button>
   <button id="flip">カメラ切替</button>
 </div>
@@ -63,7 +62,8 @@ vid.style.cssText='position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;po
 var sm=document.createElement('canvas'),W=80,H=60;sm.width=W;sm.height=H;
 var sctx=sm.getContext('2d',{willReadFrequently:true});
 var facing='environment',stream=null,ref=null,tx=0.5,th=0.5,model=null,preds=[],started=false,starting=false;
-function resize(){cv.width=innerWidth*devicePixelRatio;cv.height=innerHeight*devicePixelRatio}
+var DPR=1;
+function resize(){cv.width=Math.round(innerWidth*DPR);cv.height=Math.round(innerHeight*DPR)}
 addEventListener('resize',resize);resize();
 
 /* ---------- geo helpers ---------- */
@@ -174,12 +174,21 @@ function navState(){
 }
 
 /* ---------- obstacle AI (COCO-SSD) ---------- */
+var objOn=false,objLoading=false;
+function addScript(src){return new Promise(function(res,rej){var s=document.createElement('script');s.src=src;s.onload=res;s.onerror=rej;document.head.appendChild(s)})}
 function loadModel(){
-  cocoSsd.load({base:'lite_mobilenet_v2'}).then(function(m){model=m;detectLoop()}).catch(function(){});
+  if(model){detectLoop();return}
+  if(objLoading)return;objLoading=true;
+  addScript('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.21.0/dist/tf.min.js')
+  .then(function(){return addScript('https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js')})
+  .then(function(){return cocoSsd.load({base:'lite_mobilenet_v2'})})
+  .then(function(m){model=m;objLoading=false;detectLoop()})
+  .catch(function(){objLoading=false;objOn=false;$('obj').checked=false});
 }
 function detectLoop(){
-  if(model&&vid.readyState>=2){model.detect(vid,12,0.3).then(function(p){preds=p;requestAnimationFrame(detectLoop)}).catch(function(){setTimeout(detectLoop,500)})}
-  else setTimeout(detectLoop,200);
+  if(!objOn)return;
+  if(model&&vid.readyState>=2){model.detect(vid,8,0.35).then(function(p){preds=p;setTimeout(detectLoop,450)}).catch(function(){setTimeout(detectLoop,800)})}
+  else setTimeout(detectLoop,300);
 }
 
 /* ---------- road segmentation AI (SegFormer via transformers.js) ---------- */
@@ -228,12 +237,12 @@ function segLoop(){
     walk=nw2;walkReady=true;segErr=0;
     aiEl.textContent='道路認識AI：動作中（'+((performance.now()-t0)/1000).toFixed(1)+'秒/回）';
   }).catch(function(){segErr++;if(segErr>=2&&segGpu&&T)segFallbackWasm()})
-  .then(function(){segBusy=false;setTimeout(segLoop,30)});
+  .then(function(){segBusy=false;setTimeout(segLoop,500)});
 }
 
 /* ---------- camera ---------- */
 function getCam(){
-  return navigator.mediaDevices.getUserMedia({video:{facingMode:facing},audio:false}).catch(function(){return navigator.mediaDevices.getUserMedia({video:true,audio:false})});
+  return navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:960}},audio:false}).catch(function(){return navigator.mediaDevices.getUserMedia({video:true,audio:false})});
 }
 function playVid(n){
   return vid.play().catch(function(e){if(n>0)return new Promise(function(r){setTimeout(r,400)}).then(function(){return playVid(n-1)});throw e});
@@ -243,7 +252,7 @@ function startCam(){
   if(stream)stream.getTracks().forEach(function(t){t.stop()});
   getCam().then(function(s){stream=s;vid.srcObject=s;return playVid(3)}).then(function(){
     $('start').hidden=true;$('ui').hidden=false;$('top').hidden=false;ref=null;
-    if(!started){started=true;loadModel();loadSeg();requestAnimationFrame(loop)}
+    if(!started){started=true;loadSeg();requestAnimationFrame(loop)}
   }).catch(function(e){$('err').textContent='カメラを使えませんでした。（'+(e&&e.name||'error')+'）'});
 }
 $('go').onclick=function(){
@@ -255,6 +264,7 @@ $('go').onclick=function(){
   Promise.resolve(p).then(startCam,startCam);
 };
 $('flip').onclick=function(){facing=facing==='environment'?'user':'environment';startCam()};
+$('obj').onchange=function(){objOn=this.checked;if(objOn)loadModel();else preds=[]};
 
 /* ---------- free space ---------- */
 function freeFromWalk(raw){
@@ -288,8 +298,10 @@ function freeFromColor(raw){
 }
 
 /* ---------- main loop ---------- */
-function loop(){
+var lastT=0;
+function loop(t){
   requestAnimationFrame(loop);
+  if(t-lastT<33)return;lastT=t;
   if(vid.readyState<2)return;
   var vw=vid.videoWidth,vh=vid.videoHeight;if(!vw)return;
   var raw=new Float32Array(W);
@@ -311,7 +323,7 @@ function loop(){
   for(var x=4;x<W-4;x++){var s=clr[x]*(1-wgt*Math.abs(x/W-xd)*2);if(s>best){best=s;bx=x}}
   tx+=((bx/W)-tx)*.18;th+=(Math.max(.12,clr[Math.round(bx)])-th)*.18;
 
-  var cw=cv.width,ch=cv.height,sc=Math.max(cw/vw,ch/vh),ox=(cw-vw*sc)/2,oy=(ch-vh*sc)/2,dp=devicePixelRatio;
+  var cw=cv.width,ch=cv.height,sc=Math.max(cw/vw,ch/vh),ox=(cw-vw*sc)/2,oy=(ch-vh*sc)/2,dp=DPR;
   ctx.drawImage(vid,ox,oy,vw*sc,vh*sc);
   function X(u){return ox+u*vw*sc}function Y(v){return oy+v*vh*sc}
 
