@@ -26,7 +26,7 @@ button{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:1
 <canvas id="cv"></canvas>
 <div id="msg"></div>
 <div id="ui" hidden>
-  <label>感度（色解析）<input id="sens" type="range" min="10" max="80" value="40"></label>
+  <label>感度（右ほど敏感）<input id="sens" type="range" min="10" max="80" value="65"></label>
   <label class="chk"><input id="usecolor" type="checkbox" checked>色解析も併用</label>
   <button id="flip">カメラ切替</button>
 </div>
@@ -55,7 +55,7 @@ function loadModel(){
 }
 function detectLoop(){
   if(model&&vid.readyState>=2){
-    model.detect(vid,12,0.4).then(function(p){preds=p;requestAnimationFrame(detectLoop)}).catch(function(){setTimeout(detectLoop,500)});
+    model.detect(vid,12,0.3).then(function(p){preds=p;requestAnimationFrame(detectLoop)}).catch(function(){setTimeout(detectLoop,500)});
   }else setTimeout(detectLoop,200);
 }
 var starting=false;
@@ -92,7 +92,7 @@ function loop(){
     for(var y=H-8;y<H;y++)for(var x=28;x<52;x++){var i=(y*W+x)*4;r+=d[i];g+=d[i+1];b+=d[i+2];n++}
     r/=n;g/=n;b/=n;
     if(!ref)ref=[r,g,b];else{ref[0]+=(r-ref[0])*.08;ref[1]+=(g-ref[1])*.08;ref[2]+=(b-ref[2])*.08}
-    var thr=+document.getElementById('sens').value;
+    var thr=90-(+document.getElementById('sens').value);
     for(var x=0;x<W;x++){
       var bad=0,stop=H-1;
       for(var y=H-1;y>=2;y--){
