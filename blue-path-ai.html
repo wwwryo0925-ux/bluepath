@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ブルーパス AI</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#0b0d10;--fg:#fff;--panel:rgba(20,22,26,.72);--accent:#2f8bff;box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,"Hiragino Sans",system-ui,sans-serif;overflow:hidden}
+#cv{position:fixed;inset:0;width:100%;height:100%;display:block}
+#ui{position:fixed;left:0;right:0;bottom:0;padding:12px 16px calc(12px + env(safe-area-inset-bottom,0px));background:var(--panel);backdrop-filter:blur(10px);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+#ui label{font-size:12px;flex:1;min-width:120px;display:flex;flex-direction:column;gap:4px}
+#ui .chk{flex-direction:row;align-items:center;gap:6px;flex:none}
+input[type=range]{width:100%}
+button{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:10px 14px;font-size:14px}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;text-align:center;padding:24px;background:var(--bg)}
+#start p{font-size:13px;opacity:.75;max-width:320px;line-height:1.6;margin:0}
+#start h1{margin:0;font-size:22px}
+#msg{position:fixed;top:calc(10px + env(safe-area-inset-top,0px));left:12px;right:12px;font-size:12px;text-align:center;opacity:.9}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="msg"></div>
+<div id="ui" hidden>
+  <label>感度（色解析）<input id="sens" type="range" min="10" max="80" value="40"></label>
+  <label class="chk"><input id="usecolor" type="checkbox" checked>色解析も併用</label>
+  <button id="flip">カメラ切替</button>
+</div>
+<div id="start">
+  <h1>ブルーパス AI</h1>
+  <p>AIが人・車・椅子などの物体を見つけ、それを避ける進路を青い線で表示します。スマホは前方・やや下向きに構えてください。</p>
+  <button id="go">カメラを開始</button>
+  <p id="err"></p>
+  <p>※デモです。歩行や運転の判断には使わないでください。</p>
+</div>
+<script>
+(function(){
+var cv=document.getElementById('cv'),ctx=cv.getContext('2d'),msg=document.getElementById('msg');
+var vid=document.createElement('video');vid.playsInline=true;vid.muted=true;
+var sm=document.createElement('canvas'),W=80,H=60;sm.width=W;sm.height=H;
+var sctx=sm.getContext('2d',{willReadFrequently:true});
+var facing='environment',stream=null,ref=null,tx=0.5,th=0.5,model=null,preds=[],started=false;
+function resize(){cv.width=innerWidth*devicePixelRatio;cv.height=innerHeight*devicePixelRatio}
+addEventListener('resize',resize);resize();
+
+function loadModel(){
+  msg.textContent='AIモデルを読み込み中…';
+  cocoSsd.load({base:'lite_mobilenet_v2'}).then(function(m){model=m;msg.textContent='';detectLoop()})
+  .catch(function(){msg.textContent='AIモデルを読み込めませんでした。色解析のみで動作中です。'});
+}
+function detectLoop(){
+  if(model&&vid.readyState>=2){
+    model.detect(vid,12,0.4).then(function(p){preds=p;requestAnimationFrame(detectLoop)}).catch(function(){setTimeout(detectLoop,500)});
+  }else setTimeout(detectLoop,200);
+}
+function start(){
+  if(stream)stream.getTracks().forEach(function(t){t.stop()});
+  navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:960}},audio:false}).then(function(s){
+    stream=s;vid.srcObject=s;return vid.play();
+  }).then(function(){
+    document.getElementById('start').hidden=true;document.getElementById('ui').hidden=false;ref=null;
+    if(!started){started=true;loadModel();requestAnimationFrame(loop)}
+  }).catch(function(e){
+    document.getElementById('err').textContent='カメラを使えませんでした。（'+(e&&e.name||'error')+'）HTTPSのページで、カメラを許可してください。';
+  });
+}
+document.getElementById('go').onclick=start;
+document.getElementById('flip').onclick=function(){facing=facing==='environment'?'user':'environment';start()};
+
+function loop(){
+  requestAnimationFrame(loop);
+  if(vid.readyState<2)return;
+  var vw=vid.videoWidth,vh=vid.videoHeight;if(!vw)return;
+  var raw=new Float32Array(W);
+  for(var x=0;x<W;x++)raw[x]=1;
+  if(document.getElementById('usecolor').checked||!model){
+    sctx.drawImage(vid,0,0,W,H);
+    var d=sctx.getImageData(0,0,W,H).data,r=0,g=0,b=0,n=0;
+    for(var y=H-8;y<H;y++)for(var x=28;x<52;x++){var i=(y*W+x)*4;r+=d[i];g+=d[i+1];b+=d[i+2];n++}
+    r/=n;g/=n;b/=n;
+    if(!ref)ref=[r,g,b];else{ref[0]+=(r-ref[0])*.08;ref[1]+=(g-ref[1])*.08;ref[2]+=(b-ref[2])*.08}
+    var thr=+document.getElementById('sens').value;
+    for(var x=0;x<W;x++){
+      var bad=0,stop=H-1;
+      for(var y=H-1;y>=2;y--){
+        var i=(y*W+x)*4,j=((y-1)*W+x)*4;
+        var dr=d[i]-ref[0],dg=d[i+1]-ref[1],db=d[i+2]-ref[2];
+        var diff=Math.sqrt(dr*dr+dg*dg+db*db)/1.7;
+        var edge=(Math.abs(d[i]-d[j])+Math.abs(d[i+1]-d[j+1])+Math.abs(d[i+2]-d[j+2]))/3;
+        if(diff>thr||edge>thr*0.9){bad++;if(bad>=2){stop=y+1;break}}else bad=0;
+        stop=y;
+      }
+      raw[x]=(H-1-stop)/(H-1);
+    }
+  }
+  // AI detections block the columns they cover, from the object's bottom edge upward
+  preds.forEach(function(p){
+    var u0=p.bbox[0]/vw-0.02,u1=(p.bbox[0]+p.bbox[2])/vw+0.02,lim=Math.max(0,1-(p.bbox[1]+p.bbox[3])/vh);
+    for(var x=0;x<W;x++){var u=(x+.5)/W;if(u>=u0&&u<=u1&&raw[x]>lim)raw[x]=lim}
+  });
+  var clr=new Float32Array(W),k=5;
+  for(var x=0;x<W;x++){var m=1;for(var q=-k;q<=k;q++){var xx=Math.min(W-1,Math.max(0,x+q));if(raw[xx]<m)m=raw[xx]}clr[x]=m}
+  var best=-1,bx=W/2;
+  for(var x=4;x<W-4;x++){var s=clr[x]*(1-0.35*Math.abs(x-W/2)/(W/2));if(s>best){best=s;bx=x}}
+  tx+=((bx/W)-tx)*.18;th+=(Math.max(.12,clr[Math.round(bx)])-th)*.18;
+
+  var cw=cv.width,ch=cv.height,sc=Math.max(cw/vw,ch/vh),ox=(cw-vw*sc)/2,oy=(ch-vh*sc)/2;
+  ctx.drawImage(vid,ox,oy,vw*sc,vh*sc);
+  function X(u){return ox+u*vw*sc}function Y(v){return oy+v*vh*sc}
+  var dp=devicePixelRatio;
+  // detection boxes
+  ctx.font=(13*dp)+'px sans-serif';ctx.textAlign='left';
+  preds.forEach(function(p){
+    var bx0=X(p.bbox[0]/vw),by0=Y(p.bbox[1]/vh),bw=p.bbox[2]/vw*vw*sc,bh=p.bbox[3]/vh*vh*sc;
+    ctx.strokeStyle='rgba(255,80,80,.95)';ctx.lineWidth=2*dp;ctx.strokeRect(bx0,by0,bw,bh);
+    var t=p.class+' '+Math.round(p.score*100)+'%',tw=ctx.measureText(t).width+8*dp;
+    ctx.fillStyle='rgba(255,80,80,.95)';ctx.fillRect(bx0,by0-18*dp,tw,18*dp);
+    ctx.fillStyle='#fff';ctx.fillText(t,bx0+4*dp,by0-5*dp);
+  });
+  // blue path
+  var sx=X(.5),sy=Y(.98),ex=X(tx),ey=Y(1-th*.92),cx=X(.5+(tx-.5)*.15),cy=Y(1-(1-(1-th*.92))*0.45-0.02);
+  ctx.lineCap='round';ctx.lineJoin='round';
+  ctx.strokeStyle='rgba(255,255,255,.9)';ctx.lineWidth=14*dp;
+  ctx.beginPath();ctx.moveTo(sx,sy);ctx.quadraticCurveTo(cx,cy,ex,ey);ctx.stroke();
+  ctx.strokeStyle='#1f7bff';ctx.lineWidth=9*dp;
+  ctx.beginPath();ctx.moveTo(sx,sy);ctx.quadraticCurveTo(cx,cy,ex,ey);ctx.stroke();
+  ctx.fillStyle='#1f7bff';ctx.beginPath();ctx.arc(ex,ey,10*dp,0,7);ctx.fill();
+  if(th<.2){ctx.fillStyle='rgba(255,70,70,.9)';ctx.font=(18*dp)+'px sans-serif';ctx.textAlign='center';ctx.fillText('進路が狭い／ふさがっています',cw/2,ch*.18)}
+}
+})();
+</script>
+</body>
+</html>
