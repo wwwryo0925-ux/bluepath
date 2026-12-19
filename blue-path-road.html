@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>ブルーパス ロード</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+[hidden]{display:none!important}
+:root{--bg:#0b0d10;--fg:#fff;--panel:rgba(20,22,26,.78);--accent:#2f8bff;box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,"Hiragino Sans",system-ui,sans-serif;overflow:hidden}
+#cv{position:fixed;inset:0;width:100%;height:100%;display:block}
+#top{position:fixed;left:0;right:0;top:0;padding:calc(8px + env(safe-area-inset-top,0px)) 12px 8px;display:flex;flex-direction:column;gap:6px;pointer-events:none}
+#top>*{pointer-events:auto}
+.row{display:flex;gap:8px}
+#q{flex:1;font-size:16px;padding:10px 12px;border-radius:10px;border:0;background:rgba(255,255,255,.92);color:#111}
+#results{display:flex;flex-direction:column;gap:4px}
+#results button{text-align:left;background:var(--panel);font-size:13px;padding:9px 12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#info{background:var(--panel);backdrop-filter:blur(10px);border-radius:12px;padding:10px 14px}
+#info b{font-size:20px;display:block}
+#info span{font-size:12px;opacity:.85}
+#msg{font-size:12px;text-align:center;text-shadow:0 1px 3px #000;min-height:14px}
+#ai{position:fixed;left:12px;bottom:calc(78px + env(safe-area-inset-bottom,0px));font-size:11px;text-shadow:0 1px 3px #000;opacity:.9}
+#ui{position:fixed;left:0;right:0;bottom:0;padding:10px 16px calc(10px + env(safe-area-inset-bottom,0px));background:var(--panel);backdrop-filter:blur(10px);display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+#ui label{font-size:12px;flex:1;min-width:120px;display:flex;flex-direction:column;gap:4px}
+input[type=range]{width:100%}
+button{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:10px 14px;font-size:14px}
+button.sub{background:#444}
+#start{position:fixed;inset:0;display:flex;flex-direction:column;gap:14px;align-items:center;justify-content:center;text-align:center;padding:24px;background:var(--bg);z-index:5}
+#start p{font-size:13px;opacity:.75;max-width:340px;line-height:1.6;margin:0}
+#start h1{margin:0;font-size:22px}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@3.21.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="top" hidden>
+  <div class="row"><input id="q" placeholder="目的地（例：東京駅）" enterkeyhint="search"><button id="sbtn">検索</button></div>
+  <div id="results"></div>
+  <div id="info" hidden></div>
+  <div id="msg"></div>
+</div>
+<div id="ai"></div>
+<div id="ui" hidden>
+  <label>色解析の感度（AI未使用時）<input id="sens" type="range" min="10" max="80" value="65"></label>
+  <button id="endnav" class="sub" hidden>ナビ終了</button>
+  <button id="flip">カメラ切替</button>
+</div>
+<div id="start">
+  <h1>ブルーパス ロード</h1>
+  <p>AIが道路・歩道・床を見分け、その上に進む道の線を青く描きます。目的地を入れると、曲がる場所では線がその方向へ曲がります。</p>
+  <p>次の画面で、カメラ・位置情報・動きと方向のセンサーの許可を求められたら、すべて「許可」を選んでください。初回はAIの読み込みに少し時間がかかります。</p>
+  <button id="go">開始</button>
+  <p id="err"></p>
+  <p>※デモです。歩きながらの画面操作や、画面だけを見ての移動はしないでください。道路や周囲の安全は必ず自分の目で確認してください。</p>
+</div>
+<script>
+(function(){
+var $=function(id){return document.getElementById(id)};
+var cv=$('cv'),ctx=cv.getContext('2d'),msg=$('msg'),aiEl=$('ai');
+var vid=document.createElement('video');vid.setAttribute('playsinline','');vid.setAttribute('autoplay','');vid.playsInline=true;vid.muted=true;
+vid.style.cssText='position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none';document.body.appendChild(vid);
+var sm=document.createElement('canvas'),W=80,H=60;sm.width=W;sm.height=H;
+var sctx=sm.getContext('2d',{willReadFrequently:true});
+var facing='environment',stream=null,ref=null,tx=0.5,th=0.5,model=null,preds=[],started=false,starting=false;
+function resize(){cv.width=innerWidth*devicePixelRatio;cv.height=innerHeight*devicePixelRatio}
+addEventListener('resize',resize);resize();
+
+/* ---------- geo helpers ---------- */
+function rad(d){return d*Math.PI/180}
+function norm(a){return ((a+180)%360+360)%360-180}
+function dist(a,b){var R=6371000,dl=rad(b[0]-a[0]),dn=rad(b[1]-a[1]),la=rad(a[0]),lb=rad(b[0]);
+  var h=Math.pow(Math.sin(dl/2),2)+Math.cos(la)*Math.cos(lb)*Math.pow(Math.sin(dn/2),2);return 2*R*Math.asin(Math.sqrt(h))}
+function bearing(a,b){var y=Math.sin(rad(b[1]-a[1]))*Math.cos(rad(b[0]));
+  var x=Math.cos(rad(a[0]))*Math.sin(rad(b[0]))-Math.sin(rad(a[0]))*Math.cos(rad(b[0]))*Math.cos(rad(b[1]-a[1]));
+  return (Math.atan2(y,x)*180/Math.PI+360)%360}
+function fmt(m){return m>=1000?(m/1000).toFixed(1)+'km':Math.round(m)+'m'}
+
+/* ---------- state ---------- */
+var pos=null,acc=null,hd=null,gpsHd=null,dest=null,pending=null,steps=[],idx=1,arrived=false,lastRoute=0,watchId=null;
+
+/* ---------- compass ---------- */
+function onOri(e){
+  var h=null;
+  if(typeof e.webkitCompassHeading==='number'){h=e.webkitCompassHeading}
+  else if(e.absolute&&e.alpha!=null&&e.beta!=null&&e.gamma!=null){
+    var a=rad(e.alpha),b=rad(e.beta),g=rad(e.gamma);
+    var rA=-Math.cos(a)*Math.sin(g)-Math.sin(a)*Math.sin(b)*Math.cos(g);
+    var rB=-Math.sin(a)*Math.sin(g)+Math.cos(a)*Math.sin(b)*Math.cos(g);
+    h=(Math.atan2(rA,rB)*180/Math.PI+360)%360;
+  }
+  if(h==null||isNaN(h))return;
+  hd=hd==null?h:(hd+norm(h-hd)*0.2+360)%360;
+}
+addEventListener('deviceorientationabsolute',onOri,true);
+addEventListener('deviceorientation',onOri,true);
+
+/* ---------- GPS ---------- */
+function startGeo(){
+  if(!navigator.geolocation){msg.textContent='この端末は位置情報に対応していません。';return}
+  if(watchId!=null)return;
+  watchId=navigator.geolocation.watchPosition(function(p){
+    pos=[p.coords.latitude,p.coords.longitude];acc=p.coords.accuracy;
+    if(p.coords.heading!=null&&!isNaN(p.coords.heading)&&p.coords.speed>0.8)gpsHd=p.coords.heading;
+    if(pending){var d=pending;pending=null;routeTo(d)}
+  },function(){msg.textContent='位置情報を取得できません。設定で位置情報の許可を確認してください。'},
+  {enableHighAccuracy:true,maximumAge:1000,timeout:20000});
+}
+
+/* ---------- search & routing ---------- */
+function search(){
+  var q=$('q').value.trim();if(!q)return;
+  var box=$('results');box.textContent='検索中…';
+  var vb=pos?'&viewbox='+(pos[1]-0.3)+','+(pos[0]+0.3)+','+(pos[1]+0.3)+','+(pos[0]-0.3):'';
+  fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=4&accept-language=ja&q='+encodeURIComponent(q)+vb)
+  .then(function(r){return r.json()}).then(function(list){
+    box.textContent='';
+    if(!list.length){box.textContent='見つかりませんでした。別の言葉で試してください。';return}
+    list.forEach(function(it){
+      var b=document.createElement('button');b.textContent=it.display_name;
+      b.onclick=function(){box.textContent='';$('q').blur();routeTo({lat:+it.lat,lon:+it.lon,name:it.display_name})};
+      box.appendChild(b);
+    });
+  }).catch(function(){box.textContent='検索に失敗しました。通信状況を確認してください。'});
+}
+function routeTo(d){
+  dest=d;
+  if(!pos){pending=d;msg.textContent='現在地を取得中です…';return}
+  lastRoute=Date.now();
+  var u='https://routing.openstreetmap.de/routed-foot/route/v1/foot/'+pos[1]+','+pos[0]+';'+d.lon+','+d.lat+'?overview=false&steps=true';
+  fetch(u).then(function(r){return r.json()}).then(function(j){
+    if(j.code!=='Ok'||!j.routes||!j.routes.length)throw 0;
+    steps=j.routes[0].legs[0].steps;idx=Math.min(1,steps.length-1);arrived=false;
+    $('endnav').hidden=false;msg.textContent='';
+  }).catch(function(){msg.textContent='ルートを取得できませんでした。';dest=null;steps=[]});
+}
+$('sbtn').onclick=search;
+$('q').addEventListener('keydown',function(e){if(e.key==='Enter')search()});
+$('endnav').onclick=function(){dest=null;steps=[];arrived=false;pending=null;$('endnav').hidden=true;$('info').hidden=true};
+setInterval(function(){
+  if(!dest||!pos||!steps.length||arrived||idx<1)return;
+  var prev=steps[idx-1],pl=[prev.maneuver.location[1],prev.maneuver.location[0]];
+  if(dist(pos,pl)>prev.distance+60&&Date.now()-lastRoute>15000){msg.textContent='ルートを再検索中…';routeTo(dest)}
+},4000);
+
+/* ---------- navigation logic ---------- */
+var MOD={'straight':[0,'直進'],'slight right':[35,'やや右'],'right':[90,'右折'],'sharp right':[140,'大きく右折'],'uturn':[155,'Uターン'],'sharp left':[-140,'大きく左折'],'left':[-90,'左折'],'slight left':[-35,'やや左']};
+function loc(s){return [s.maneuver.location[1],s.maneuver.location[0]]}
+function turnInfo(s){
+  var t=s.maneuver.type,m=s.maneuver.modifier,r=MOD[m]||[0,'直進'];
+  if(t==='roundabout'||t==='rotary')return {a:r[0],t:'ロータリー'};
+  return {a:r[0],t:r[1]};
+}
+function glyph(a){
+  if(Math.abs(a)>=150)return '↶';if(a>=120)return '↘';if(a>=60)return '↱';if(a>=20)return '↗';
+  if(a<=-120)return '↙';if(a<=-60)return '↰';if(a<=-20)return '↖';return '↑';
+}
+function navState(){
+  if(!dest||!pos||!steps.length)return null;
+  while(idx<steps.length-1&&dist(pos,loc(steps[idx]))<18)idx++;
+  var st=steps[idx],tgt=loc(st),d=dist(pos,tgt),last=idx===steps.length-1;
+  if(last&&d<20)arrived=true;
+  var h=hd!=null?hd:gpsHd,rel=h!=null?norm(bearing(pos,tgt)-h):0;
+  var ti=turnInfo(st),total=d;for(var j=idx;j<steps.length;j++)total+=steps[j].distance||0;
+  return {d:d,last:last,rel:rel,turn:ti,total:total,hasHd:h!=null};
+}
+
+/* ---------- obstacle AI (COCO-SSD) ---------- */
+function loadModel(){
+  cocoSsd.load({base:'lite_mobilenet_v2'}).then(function(m){model=m;detectLoop()}).catch(function(){});
+}
+function detectLoop(){
+  if(model&&vid.readyState>=2){model.detect(vid,12,0.3).then(function(p){preds=p;requestAnimationFrame(detectLoop)}).catch(function(){setTimeout(detectLoop,500)})}
+  else setTimeout(detectLoop,200);
+}
+
+/* ---------- road segmentation AI (SegFormer via transformers.js) ---------- */
+var T=null,seg=null,segGpu=false,segErr=0,segBusy=false,segRunning=false,walk=new Uint8Array(W*H),walkReady=false;
+var SAFERE=/^(sidewalk|pavement|floor|path|earth|ground|grass|field|sand|rug|runway|stairs|crosswalk)/i;
+var ROADRE=/^road/i,roadMode=false;
+var SEGMODEL='Xenova/segformer-b0-finetuned-ade-512-512';
+var segCv=document.createElement('canvas');
+function loadSeg(){
+  aiEl.textContent='道路認識AIを読み込み中…（初回は少し時間がかかります）';
+  import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.3.3').then(function(mod){
+    T=mod;T.env.allowLocalModels=false;
+    var wasm=function(){return T.pipeline('image-segmentation',SEGMODEL)};
+    if(navigator.gpu){
+      return T.pipeline('image-segmentation',SEGMODEL,{device:'webgpu',dtype:'fp32'}).then(function(s){segGpu=true;return s}).catch(wasm);
+    }
+    return wasm();
+  }).then(function(s){
+    seg=s;aiEl.textContent='道路認識AI：準備完了';
+    if(!segRunning){segRunning=true;segLoop()}
+  }).catch(function(){aiEl.textContent='道路認識AIを読み込めませんでした（色の解析で代用中）'});
+}
+function segFallbackWasm(){
+  seg=null;segGpu=false;aiEl.textContent='道路認識AIを切り替え中…';
+  T.pipeline('image-segmentation',SEGMODEL).then(function(s){seg=s;segErr=0}).catch(function(){aiEl.textContent='道路認識AIが動きませんでした（色の解析で代用中）'});
+}
+function segLoop(){
+  if(!seg||vid.readyState<2||segBusy){setTimeout(segLoop,300);return}
+  segBusy=true;var t0=performance.now();
+  var vw=vid.videoWidth,vh=vid.videoHeight,sw=256,sh=Math.round(256*vh/vw);
+  segCv.width=sw;segCv.height=sh;segCv.getContext('2d').drawImage(vid,0,0,sw,sh);
+  seg(segCv.toDataURL('image/jpeg',0.8)).then(function(res){
+    var nw=new Uint8Array(W*H);
+    res.forEach(function(r){
+      var safe=SAFERE.test(r.label),road=ROADRE.test(r.label);
+      if(!safe&&!road)return;
+      var m=r.mask,md=m.data,mw=m.width,mh=m.height,chn=m.channels||1;
+      for(var y=0;y<H;y++){var my=Math.min(mh-1,Math.floor((y+.5)/H*mh));
+        for(var x=0;x<W;x++){var mx=Math.min(mw-1,Math.floor((x+.5)/W*mw));
+          if(md[(my*mw+mx)*chn]>127){if(safe)nw[y*W+x]=2;else if(nw[y*W+x]===0)nw[y*W+x]=1}}}
+    });
+    var safeCount=0;for(var y=Math.floor(H/2);y<H;y++)for(var x=0;x<W;x++)if(nw[y*W+x]===2)safeCount++;
+    roadMode=safeCount<40;
+    var nw2=new Uint8Array(W*H);
+    for(var i=0;i<W*H;i++)nw2[i]=roadMode?(nw[i]>=1?1:0):(nw[i]===2?1:0);
+    walk=nw2;walkReady=true;segErr=0;
+    aiEl.textContent='道路認識AI：動作中（'+((performance.now()-t0)/1000).toFixed(1)+'秒/回）';
+  }).catch(function(){segErr++;if(segErr>=2&&segGpu&&T)segFallbackWasm()})
+  .then(function(){segBusy=false;setTimeout(segLoop,30)});
+}
+
+/* ---------- camera ---------- */
+function getCam(){
+  return navigator.mediaDevices.getUserMedia({video:{facingMode:facing},audio:false}).catch(function(){return navigator.mediaDevices.getUserMedia({video:true,audio:false})});
+}
+function playVid(n){
+  return vid.play().catch(function(e){if(n>0)return new Promise(function(r){setTimeout(r,400)}).then(function(){return playVid(n-1)});throw e});
+}
+function startCam(){
+  if(starting)return;starting=true;setTimeout(function(){starting=false},1500);
+  if(stream)stream.getTracks().forEach(function(t){t.stop()});
+  getCam().then(function(s){stream=s;vid.srcObject=s;return playVid(3)}).then(function(){
+    $('start').hidden=true;$('ui').hidden=false;$('top').hidden=false;ref=null;
+    if(!started){started=true;loadModel();loadSeg();requestAnimationFrame(loop)}
+  }).catch(function(e){$('err').textContent='カメラを使えませんでした。（'+(e&&e.name||'error')+'）'});
+}
+$('go').onclick=function(){
+  var p=null;
+  if(window.DeviceOrientationEvent&&typeof DeviceOrientationEvent.requestPermission==='function'){
+    p=DeviceOrientationEvent.requestPermission().catch(function(){});
+  }
+  startGeo();
+  Promise.resolve(p).then(startCam,startCam);
+};
+$('flip').onclick=function(){facing=facing==='environment'?'user':'environment';startCam()};
+
+/* ---------- free space ---------- */
+function freeFromWalk(raw){
+  for(var x=0;x<W;x++){
+    var miss=0,stop=H-1;
+    for(var y=H-1;y>=0;y--){
+      if(walk[y*W+x]){miss=0;stop=y}else{miss++;if(miss>=3)break}
+    }
+    raw[x]=(H-1-stop)/(H-1);
+  }
+}
+function freeFromColor(raw){
+  sctx.drawImage(vid,0,0,W,H);
+  var d=sctx.getImageData(0,0,W,H).data,r=0,g=0,b=0,n=0;
+  for(var y=H-8;y<H;y++)for(var x=28;x<52;x++){var i=(y*W+x)*4;r+=d[i];g+=d[i+1];b+=d[i+2];n++}
+  r/=n;g/=n;b/=n;
+  if(!ref)ref=[r,g,b];else{ref[0]+=(r-ref[0])*.08;ref[1]+=(g-ref[1])*.08;ref[2]+=(b-ref[2])*.08}
+  var thr=90-(+$('sens').value);
+  for(var x=0;x<W;x++){
+    var bad=0,stop=H-1;
+    for(var y=H-1;y>=2;y--){
+      var i=(y*W+x)*4,j=((y-1)*W+x)*4;
+      var dr=d[i]-ref[0],dg=d[i+1]-ref[1],db=d[i+2]-ref[2];
+      var diff=Math.sqrt(dr*dr+dg*dg+db*db)/1.7;
+      var edge=(Math.abs(d[i]-d[j])+Math.abs(d[i+1]-d[j+1])+Math.abs(d[i+2]-d[j+2]))/3;
+      if(diff>thr||edge>thr*0.9){bad++;if(bad>=2){stop=y+1;break}}else bad=0;
+      stop=y;
+    }
+    raw[x]=(H-1-stop)/(H-1);
+  }
+}
+
+/* ---------- main loop ---------- */
+function loop(){
+  requestAnimationFrame(loop);
+  if(vid.readyState<2)return;
+  var vw=vid.videoWidth,vh=vid.videoHeight;if(!vw)return;
+  var raw=new Float32Array(W);
+  if(walkReady)freeFromWalk(raw);else freeFromColor(raw);
+  preds.forEach(function(p){
+    var u0=p.bbox[0]/vw-0.02,u1=(p.bbox[0]+p.bbox[2])/vw+0.02,lim=Math.max(0,1-(p.bbox[1]+p.bbox[3])/vh);
+    for(var x=0;x<W;x++){var u=(x+.5)/W;if(u>=u0&&u<=u1&&raw[x]>lim)raw[x]=lim}
+  });
+  var clr=new Float32Array(W),k=5;
+  for(var x=0;x<W;x++){var m=1;for(var q=-k;q<=k;q++){var xx=Math.min(W-1,Math.max(0,x+q));if(raw[xx]<m)m=raw[xx]}clr[x]=m}
+
+  var ns=navState(),active=ns&&!arrived,near=false,xd=0.5;
+  if(active){
+    near=ns.d<45&&!ns.last;
+    xd=0.5+(near?Math.max(-1.2,Math.min(1.2,ns.turn.a/90))*0.34:Math.max(-80,Math.min(80,ns.rel))/80*0.28);
+  }
+  if(roadMode&&!active)xd=0.66;
+  var wgt=active?0.9:0.35,best=-9,bx=W/2;
+  for(var x=4;x<W-4;x++){var s=clr[x]*(1-wgt*Math.abs(x/W-xd)*2);if(s>best){best=s;bx=x}}
+  tx+=((bx/W)-tx)*.18;th+=(Math.max(.12,clr[Math.round(bx)])-th)*.18;
+
+  var cw=cv.width,ch=cv.height,sc=Math.max(cw/vw,ch/vh),ox=(cw-vw*sc)/2,oy=(ch-vh*sc)/2,dp=devicePixelRatio;
+  ctx.drawImage(vid,ox,oy,vw*sc,vh*sc);
+  function X(u){return ox+u*vw*sc}function Y(v){return oy+v*vh*sc}
+
+  // obstacle boxes
+  ctx.font=(13*dp)+'px sans-serif';ctx.textAlign='left';
+  preds.forEach(function(p){
+    var x0=X(p.bbox[0]/vw),y0=Y(p.bbox[1]/vh),bw=p.bbox[2]*sc,bh=p.bbox[3]*sc;
+    ctx.strokeStyle='rgba(255,80,80,.95)';ctx.lineWidth=2*dp;ctx.strokeRect(x0,y0,bw,bh);
+    var t=p.class,tw=ctx.measureText(t).width+8*dp;
+    ctx.fillStyle='rgba(255,80,80,.95)';ctx.fillRect(x0,y0-18*dp,tw,18*dp);ctx.fillStyle='#fff';ctx.fillText(t,x0+4*dp,y0-5*dp);
+  });
+
+  // path on the ground (bezier snapped to the walkable area)
+  var P0=[.5,.97],P2=[tx,1-th*.92],P1=[.5+(tx-.5)*.15,1-th*.92*0.45-0.02],N=26,P=[];
+  for(var i=0;i<=N;i++){
+    var t=i/N,a=(1-t)*(1-t),b=2*(1-t)*t,c=t*t;
+    var u=a*P0[0]+b*P1[0]+c*P2[0],v=a*P0[1]+b*P1[1]+c*P2[1];
+    if(walkReady){
+      var row=Math.max(0,Math.min(H-1,Math.round(v*(H-1)))),col=Math.max(0,Math.min(W-1,Math.round(u*(W-1))));
+      if(walk[row*W+col]){
+        var l=col,r=col;while(l>0&&walk[row*W+l-1])l--;while(r<W-1&&walk[row*W+r+1])r++;
+        if(roadMode&&r-l>14){u=u*0.3+(Math.max(l,r-7)/(W-1))*0.7}
+        else if(r-l>6){u=u*0.55+((l+r)/2/(W-1))*0.45}
+      }
+    }
+    P.push([u,v]);
+  }
+  for(var i=1;i<N;i++)P[i][0]=(P[i-1][0]+2*P[i][0]+P[i+1][0])/4;
+  var pts=P.map(function(p){return [X(p[0]),Y(p[1])]});
+  var hz=0.3;
+  function hw(v){var f=Math.max(0,Math.min(1,(v-hz)/(1-hz)));return (5+50*f)*dp}
+  ctx.beginPath();
+  for(var i=0;i<=N;i++){var w=hw(P[i][1]);if(i===0)ctx.moveTo(pts[i][0]-w,pts[i][1]);else ctx.lineTo(pts[i][0]-w,pts[i][1])}
+  for(var i=N;i>=0;i--){var w=hw(P[i][1]);ctx.lineTo(pts[i][0]+w,pts[i][1])}
+  ctx.closePath();ctx.fillStyle='rgba(31,123,255,.5)';ctx.fill();
+  ctx.lineWidth=3*dp;ctx.strokeStyle='rgba(255,255,255,.9)';ctx.lineJoin='round';ctx.stroke();
+  function tri(px,py,ang,size){
+    var ux=Math.sin(ang),uy=-Math.cos(ang),nx=-uy,ny=ux;
+    ctx.beginPath();ctx.moveTo(px+ux*size,py+uy*size);ctx.lineTo(px-ux*size*0.4+nx*size*0.9,py-uy*size*0.4+ny*size*0.9);
+    ctx.lineTo(px-ux*size*0.4-nx*size*0.9,py-uy*size*0.4-ny*size*0.9);ctx.closePath();
+  }
+  [4,10,16,21].forEach(function(i){
+    var p0=pts[i-1],p1=pts[i+1],ang=Math.atan2(p1[0]-p0[0],-(p1[1]-p0[1]));
+    tri(pts[i][0],pts[i][1],ang,hw(P[i][1])*0.55);ctx.fillStyle='rgba(255,255,255,.9)';ctx.fill();
+  });
+  var e0=pts[N-2],e1=pts[N],eang=Math.atan2(e1[0]-e0[0],-(e1[1]-e0[1])),es=hw(P[N][1])*1.6+10*dp;
+  tri(e1[0],e1[1],eang,es);ctx.fillStyle='#1f7bff';ctx.fill();ctx.lineWidth=3*dp;ctx.strokeStyle='#fff';ctx.stroke();
+
+  // HUD
+  var info=$('info');
+  if(active){
+    info.hidden=false;info.innerHTML='<b></b><span></span>';
+    var head=ns.last?'目的地':ns.turn.t,ga=ns.last?0:ns.turn.a;
+    info.firstChild.textContent=glyph(near?ga:0)+'　'+(near?'まもなく ':'')+head+(near?'':'まで')+'　'+fmt(ns.d);
+    var sub='目的地まで '+fmt(ns.total);
+    if(!ns.hasHd)sub+='　※方位が取れないため、向きの補正は使っていません';
+    else if(Math.abs(ns.rel)>100&&!near)sub+='　※ルートは後ろ側です。向きを変えてください';
+    info.lastChild.textContent=sub;
+  }else if(arrived){info.hidden=false;info.innerHTML='<b>目的地に到着しました</b>'}
+  if(roadMode&&walkReady){ctx.fillStyle='rgba(255,190,0,.98)';ctx.font='bold '+(16*dp)+'px sans-serif';ctx.textAlign='center';ctx.fillText('歩道が見えません。車道の右端を表示中です。車に注意してください',cw/2,ch*.22)}
+  if(th<.28){ctx.fillStyle='rgba(255,70,70,.95)';ctx.font='bold '+(20*dp)+'px sans-serif';ctx.textAlign='center';ctx.fillText('前方に障害物があります',cw/2,ch*.3)}
+  if(acc!=null&&!msg.textContent&&acc>50&&dest)msg.textContent='GPSの精度が低い状態です（±'+Math.round(acc)+'m）。屋外の開けた場所で使ってください。';
+  else if(acc!=null&&acc<=50&&/GPSの精度/.test(msg.textContent))msg.textContent='';
+}
+})();
+</script>
+</body>
+</html>
