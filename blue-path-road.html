@@ -99,12 +99,20 @@ addEventListener('deviceorientation',onOri,true);
 function startGeo(){
   if(!navigator.geolocation){msg.textContent='この端末は位置情報に対応していません。';return}
   if(watchId!=null)return;
-  watchId=navigator.geolocation.watchPosition(function(p){
+  var ok=function(p){
     pos=[p.coords.latitude,p.coords.longitude];acc=p.coords.accuracy;
     if(p.coords.heading!=null&&!isNaN(p.coords.heading)&&p.coords.speed>0.8)gpsHd=p.coords.heading;
+    if(/現在地|位置情報/.test(msg.textContent))msg.textContent='';
     if(pending){var d=pending;pending=null;routeTo(d)}
-  },function(){msg.textContent='位置情報を取得できません。設定で位置情報の許可を確認してください。'},
-  {enableHighAccuracy:true,maximumAge:1000,timeout:20000});
+  };
+  var bad=function(e){
+    var t={1:'位置情報が許可されていません。設定アプリで、Safariの位置情報を許可してください。',
+           2:'現在地を特定できません。Wi-Fiをオンにして、窓際や屋外で試してください。',
+           3:'現在地の取得に時間がかかっています。窓際や屋外へ移動して、そのままお待ちください。'}[e&&e.code]||'位置情報を取得できません。';
+    if(!pos)msg.textContent=t;
+  };
+  navigator.geolocation.getCurrentPosition(ok,function(){},{enableHighAccuracy:false,maximumAge:600000,timeout:15000});
+  watchId=navigator.geolocation.watchPosition(ok,bad,{enableHighAccuracy:true,maximumAge:2000,timeout:30000});
 }
 
 /* ---------- search & routing ---------- */
