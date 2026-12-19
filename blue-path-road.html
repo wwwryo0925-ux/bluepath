@@ -41,6 +41,7 @@ button.sub{background:#444}
 <div id="ai"></div>
 <div id="ui" hidden>
   <label>色解析の感度（AI未使用時）<input id="sens" type="range" min="10" max="80" value="65"></label>
+  <label style="flex:none;flex-direction:row;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="segsw" checked>道路認識AI</label>
   <label style="flex:none;flex-direction:row;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="obj">物体の検出（重い）</label>
   <button id="endnav" class="sub" hidden>ナビ終了</button>
   <button id="flip">カメラ切替</button>
@@ -196,7 +197,8 @@ var T=null,seg=null,segGpu=false,segErr=0,segBusy=false,segRunning=false,walk=ne
 var SAFERE=/^(sidewalk|pavement|floor|path|earth|ground|grass|field|sand|rug|runway|stairs|crosswalk)/i;
 var ROADRE=/^road/i,roadMode=false;
 var SEGMODEL='Xenova/segformer-b0-finetuned-ade-512-512';
-var segCv=document.createElement('canvas');
+var segCv=document.createElement('canvas'),segOn=true,segSmall=true;
+function shrinkSeg(s){try{var pr=s.processor;if(pr)pr.size={width:256,height:256}}catch(e){}return s}
 function loadSeg(){
   aiEl.textContent='道路認識AIを読み込み中…（初回は少し時間がかかります）';
   import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.3.3').then(function(mod){
@@ -207,16 +209,16 @@ function loadSeg(){
     }
     return wasm();
   }).then(function(s){
-    seg=s;aiEl.textContent='道路認識AI：準備完了';
+    seg=shrinkSeg(s);aiEl.textContent='道路認識AI：準備完了';
     if(!segRunning){segRunning=true;segLoop()}
   }).catch(function(){aiEl.textContent='道路認識AIを読み込めませんでした（色の解析で代用中）'});
 }
 function segFallbackWasm(){
   seg=null;segGpu=false;aiEl.textContent='道路認識AIを切り替え中…';
-  T.pipeline('image-segmentation',SEGMODEL).then(function(s){seg=s;segErr=0}).catch(function(){aiEl.textContent='道路認識AIが動きませんでした（色の解析で代用中）'});
+  T.pipeline('image-segmentation',SEGMODEL).then(function(s){seg=shrinkSeg(s);segErr=0}).catch(function(){aiEl.textContent='道路認識AIが動きませんでした（色の解析で代用中）'});
 }
 function segLoop(){
-  if(!seg||vid.readyState<2||segBusy){setTimeout(segLoop,300);return}
+  if(!seg||!segOn||document.hidden||vid.readyState<2||segBusy){setTimeout(segLoop,400);return}
   segBusy=true;var t0=performance.now();
   var vw=vid.videoWidth,vh=vid.videoHeight,sw=256,sh=Math.round(256*vh/vw);
   segCv.width=sw;segCv.height=sh;segCv.getContext('2d').drawImage(vid,0,0,sw,sh);
@@ -236,8 +238,12 @@ function segLoop(){
     for(var i=0;i<W*H;i++)nw2[i]=roadMode?(nw[i]>=1?1:0):(nw[i]===2?1:0);
     walk=nw2;walkReady=true;segErr=0;
     aiEl.textContent='道路認識AI：動作中（'+((performance.now()-t0)/1000).toFixed(1)+'秒/回）';
-  }).catch(function(){segErr++;if(segErr>=2&&segGpu&&T)segFallbackWasm()})
-  .then(function(){segBusy=false;setTimeout(segLoop,500)});
+  }).catch(function(){segErr++;
+    if(segErr>=2){
+      if(segSmall){segSmall=false;try{seg.processor.size={width:512,height:512}}catch(e){}segErr=0}
+      else if(segGpu&&T)segFallbackWasm();
+    }})
+  .then(function(){segBusy=false;setTimeout(segLoop,1200)});
 }
 
 /* ---------- camera ---------- */
@@ -264,6 +270,11 @@ $('go').onclick=function(){
   Promise.resolve(p).then(startCam,startCam);
 };
 $('flip').onclick=function(){facing=facing==='environment'?'user':'environment';startCam()};
+$('segsw').onchange=function(){
+  segOn=this.checked;
+  if(!segOn){walkReady=false;roadMode=false;aiEl.textContent='道路認識AI：オフ（色の解析で動作中）'}
+  else aiEl.textContent='道路認識AI：再開します…';
+};
 $('obj').onchange=function(){objOn=this.checked;if(objOn)loadModel();else preds=[]};
 
 /* ---------- free space ---------- */
