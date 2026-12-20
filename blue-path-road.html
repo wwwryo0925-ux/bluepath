@@ -41,15 +41,15 @@ button.sub{background:#444}
 <div id="ai"></div>
 <div id="ui" hidden>
   <label>色解析の感度（AI未使用時）<input id="sens" type="range" min="10" max="80" value="65"></label>
-  <label style="flex:none;flex-direction:row;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="segsw" checked>道路認識AI</label>
+  <label style="flex:none;flex-direction:row;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="segsw">道路認識AI（重い）</label>
   <label style="flex:none;flex-direction:row;align-items:center;gap:6px;min-width:0"><input type="checkbox" id="obj">物体の検出（重い）</label>
   <button id="endnav" class="sub" hidden>ナビ終了</button>
   <button id="flip">カメラ切替</button>
 </div>
 <div id="start">
   <h1>ブルーパス ロード</h1>
-  <p>AIが道路・歩道・床を見分け、その上に進む道の線を青く描きます。目的地を入れると、曲がる場所では線がその方向へ曲がります。</p>
-  <p>次の画面で、カメラ・位置情報・動きと方向のセンサーの許可を求められたら、すべて「許可」を選んでください。初回はAIの読み込みに少し時間がかかります。</p>
+  <p>足元の路面を目安に、その上へ進む道の線を青く描きます。目的地を入れると、曲がる場所では線がその方向へ曲がります。下の「道路認識AI」をオンにすると、AIで歩道と車道も見分けます（重いので、動作に余裕のある端末向けです）。</p>
+  <p>次の画面で、カメラ・位置情報・動きと方向のセンサーの許可を求められたら、すべて「許可」を選んでください。</p>
   <button id="go">開始</button>
   <p id="err"></p>
   <p>※デモです。歩きながらの画面操作や、画面だけを見ての移動はしないでください。道路や周囲の安全は必ず自分の目で確認してください。</p>
@@ -197,17 +197,14 @@ var T=null,seg=null,segGpu=false,segErr=0,segBusy=false,segRunning=false,walk=ne
 var SAFERE=/^(sidewalk|pavement|floor|path|earth|ground|grass|field|sand|rug|runway|stairs|crosswalk)/i;
 var ROADRE=/^road/i,roadMode=false;
 var SEGMODEL='Xenova/segformer-b0-finetuned-ade-512-512';
-var segCv=document.createElement('canvas'),segOn=true,segSmall=true;
+var segCv=document.createElement('canvas'),segOn=false,segSmall=true,segStarted=false;
 function shrinkSeg(s){try{var pr=s.processor;if(pr)pr.size={width:256,height:256}}catch(e){}return s}
 function loadSeg(){
+  segStarted=true;
   aiEl.textContent='道路認識AIを読み込み中…（初回は少し時間がかかります）';
   import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.3.3').then(function(mod){
     T=mod;T.env.allowLocalModels=false;
-    var wasm=function(){return T.pipeline('image-segmentation',SEGMODEL)};
-    if(navigator.gpu){
-      return T.pipeline('image-segmentation',SEGMODEL,{device:'webgpu',dtype:'fp32'}).then(function(s){segGpu=true;return s}).catch(wasm);
-    }
-    return wasm();
+    return T.pipeline('image-segmentation',SEGMODEL,{dtype:'q8'});
   }).then(function(s){
     seg=shrinkSeg(s);aiEl.textContent='道路認識AI：準備完了';
     if(!segRunning){segRunning=true;segLoop()}
@@ -237,7 +234,9 @@ function segLoop(){
     var nw2=new Uint8Array(W*H);
     for(var i=0;i<W*H;i++)nw2[i]=roadMode?(nw[i]>=1?1:0):(nw[i]===2?1:0);
     walk=nw2;walkReady=true;segErr=0;
-    aiEl.textContent='道路認識AI：動作中（'+((performance.now()-t0)/1000).toFixed(1)+'秒/回）';
+    var secs=(performance.now()-t0)/1000;
+    aiEl.textContent='道路認識AI：動作中（'+secs.toFixed(1)+'秒/回）';
+    if(secs>4){segOn=false;$('segsw').checked=false;walkReady=false;roadMode=false;aiEl.textContent='道路認識AIが重すぎるため、自動でオフにしました（色の解析で動作中）'}
   }).catch(function(){segErr++;
     if(segErr>=2){
       if(segSmall){segSmall=false;try{seg.processor.size={width:512,height:512}}catch(e){}segErr=0}
@@ -258,7 +257,7 @@ function startCam(){
   if(stream)stream.getTracks().forEach(function(t){t.stop()});
   getCam().then(function(s){stream=s;vid.srcObject=s;return playVid(3)}).then(function(){
     $('start').hidden=true;$('ui').hidden=false;$('top').hidden=false;ref=null;
-    if(!started){started=true;loadSeg();requestAnimationFrame(loop)}
+    if(!started){started=true;aiEl.textContent='軽量モード：色の解析で動作中（AIなし）';requestAnimationFrame(loop)}
   }).catch(function(e){$('err').textContent='カメラを使えませんでした。（'+(e&&e.name||'error')+'）'});
 }
 $('go').onclick=function(){
@@ -273,7 +272,7 @@ $('flip').onclick=function(){facing=facing==='environment'?'user':'environment';
 $('segsw').onchange=function(){
   segOn=this.checked;
   if(!segOn){walkReady=false;roadMode=false;aiEl.textContent='道路認識AI：オフ（色の解析で動作中）'}
-  else aiEl.textContent='道路認識AI：再開します…';
+  else{aiEl.textContent='道路認識AI：読み込み中…（重いときはオフにしてください）';if(!seg&&!segStarted)loadSeg()}
 };
 $('obj').onchange=function(){objOn=this.checked;if(objOn)loadModel();else preds=[]};
 
@@ -312,7 +311,7 @@ function freeFromColor(raw){
 var lastT=0;
 function loop(t){
   requestAnimationFrame(loop);
-  if(t-lastT<33)return;lastT=t;
+  if(t-lastT<40)return;lastT=t;
   if(vid.readyState<2)return;
   var vw=vid.videoWidth,vh=vid.videoHeight;if(!vw)return;
   var raw=new Float32Array(W);
