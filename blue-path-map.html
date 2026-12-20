@@ -10,7 +10,7 @@
 [hidden]{display:none!important}
 :root{--panel:rgba(20,22,26,.86);--accent:#2f8bff;box-sizing:border-box}
 html,body{height:100%;margin:0;font-family:-apple-system,"Hiragino Sans",system-ui,sans-serif;overflow:hidden;background:#dfe3e8}
-#map{position:fixed;inset:0}
+#map{position:fixed;inset:0;-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
 #top{position:fixed;left:0;right:0;top:0;z-index:1000;padding:calc(8px + env(safe-area-inset-top,0px)) 10px 8px;display:flex;flex-direction:column;gap:6px;pointer-events:none}
 #top>*{pointer-events:auto}
 .row{display:flex;gap:8px}
@@ -45,7 +45,7 @@ body.cam #fab{bottom:calc(40% + 16px)}
 <div id="cam"><canvas id="cv"></canvas></div>
 <div id="top" hidden>
   <div class="row"><input id="q" placeholder="目的地（例：東京駅）" enterkeyhint="search"><button id="sbtn">検索</button></div>
-  <div class="row"><button id="gsearch" class="g" style="flex:1;font-size:13px">Googleマップで探す</button><button id="paste" class="g" style="flex:1;font-size:13px">共有した内容を貼り付け</button><button id="pick" class="g" style="flex:1;font-size:13px">地図で選ぶ</button></div>
+  <div class="row"><button id="gsearch" class="g" style="flex:1;font-size:13px">Googleマップで探す</button><button id="paste" class="g" style="flex:1;font-size:13px">共有した内容を貼り付け</button></div>
   <div id="results"></div>
   <div id="info" hidden></div>
   <div id="msg"></div>
@@ -58,7 +58,7 @@ body.cam #fab{bottom:calc(40% + 16px)}
 </div>
 <div id="start">
   <h1>ブルーパス マップ</h1>
-  <p>目的地を入れると、実際の道に沿った徒歩ルートを青い線で地図に表示します。下のカメラ映像の地面にも、進む道を青い線で出します。曲がる場所と距離も上に案内します。</p>
+  <p>目的地を入れると、実際の道に沿った徒歩ルートを青い線で地図に表示します。下のカメラ映像の地面にも、進む道を青い線で出します。曲がる場所と距離も上に案内します。地図を長押しすると、その場所を目的地にできます。</p>
   <p>次の画面で、カメラ・位置情報・動きと方向のセンサーの許可を求められたら、すべて「許可」を選んでください。</p>
   <button id="go">開始</button>
   <p>※デモです。歩きながらの画面操作はしないでください。道路の状況や信号は、必ず自分の目で確認してください。</p>
@@ -216,7 +216,7 @@ function handleShared(text){
     $('q').value=one;
   }
   c=c.filter(function(x,i){return x&&c.indexOf(x)===i});
-  if(!c.length){box.textContent=p.short?'短縮リンクだけでは場所を読み取れません。「地図で選ぶ」を押して、このアプリの地図で同じ場所をタップしてください。':'場所を読み取れませんでした。';return}
+  if(!c.length){box.textContent=p.short?'短縮リンクだけでは場所を読み取れません。このアプリの地図で、同じ場所を長押ししてください。':'場所を読み取れませんでした。';return}
   box.textContent='検索中…';
   runCandidates(c).then(function(r){if(my!==seq)return;showResults(r)});
 }
@@ -238,7 +238,7 @@ function routeTo(d){
     map.fitBounds(line.getBounds(),{padding:[60,60]});follow=false;
     $('endnav').hidden=false;$('gmap').hidden=false;msg.textContent='';
     updateNav();
-  }).catch(function(){msg.textContent='ルートを取得できませんでした。';dest=null;steps=[];routeLL=[]});
+  }).catch(function(){msg.textContent='ルートを取得できませんでした。';dest=null;steps=[];routeLL=[];if(dstMark){map.removeLayer(dstMark);dstMark=null}});
 }
 function clearRoute(){
   dest=null;steps=[];routeLL=[];arrived=false;pending=null;
@@ -279,26 +279,34 @@ $('gsearch').onclick=function(){
   var q=$('q').value.trim();
   window.open(q?'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(q):'https://www.google.com/maps','_blank');
 };
-var pickMode=false,pickMark=null;
-$('pick').onclick=function(){
-  pickMode=!pickMode;this.textContent=pickMode?'選ぶのをやめる':'地図で選ぶ';
-  if(!pickMode&&pickMark){map.removeLayer(pickMark);pickMark=null}
-  $('results').textContent=pickMode?'目的地にしたい場所を、下の地図でタップしてください。地図は拡大して合わせると正確です。':'';
-};
-map.on('click',function(e){
-  if(!pickMode)return;
+function setDestFromMap(ll){
+  if(navigator.vibrate)navigator.vibrate(30);
   follow=false;
-  if(pickMark)map.removeLayer(pickMark);
-  pickMark=L.marker(e.latlng,{icon:dstIcon,interactive:false}).addTo(map);
-  var box=$('results');box.textContent='';
-  var b=document.createElement('button');b.textContent='ここへ案内する';
-  b.onclick=function(){
-    pickMode=false;$('pick').textContent='地図で選ぶ';
-    if(pickMark){map.removeLayer(pickMark);pickMark=null}
-    box.textContent='';routeTo({lat:e.latlng.lat,lon:e.latlng.lng,name:'地図で選んだ場所'});
-  };
-  box.appendChild(b);
+  if(dstMark)map.removeLayer(dstMark);
+  dstMark=L.marker(ll,{icon:dstIcon,interactive:false}).addTo(map);
+  $('results').textContent='';
+  msg.textContent='長押しした場所へのルートを検索中…';
+  routeTo({lat:ll.lat,lon:ll.lng,name:'地図で選んだ場所'});
+}
+var lpTimer=null,lpStart=null,lpPtrs={},mc=map.getContainer();
+function lpCancel(){if(lpTimer){clearTimeout(lpTimer);lpTimer=null}}
+mc.addEventListener('pointerdown',function(e){
+  if(e.target.closest&&e.target.closest('.leaflet-control'))return;
+  lpPtrs[e.pointerId]=1;
+  if(Object.keys(lpPtrs).length>1){lpCancel();return}
+  lpStart=[e.clientX,e.clientY];
+  var r=mc.getBoundingClientRect(),pt=L.point(e.clientX-r.left,e.clientY-r.top);
+  lpCancel();
+  lpTimer=setTimeout(function(){lpTimer=null;setDestFromMap(map.containerPointToLatLng(pt))},650);
 });
+mc.addEventListener('pointermove',function(e){
+  if(lpTimer&&lpStart&&Math.hypot(e.clientX-lpStart[0],e.clientY-lpStart[1])>12)lpCancel();
+});
+['pointerup','pointercancel','pointerleave'].forEach(function(n){
+  mc.addEventListener(n,function(e){delete lpPtrs[e.pointerId];lpCancel()});
+});
+map.on('movestart zoomstart',lpCancel);
+mc.addEventListener('contextmenu',function(e){e.preventDefault()});
 $('paste').onclick=function(){
   var box=$('results');
   if(navigator.clipboard&&navigator.clipboard.readText){
