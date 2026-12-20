@@ -44,6 +44,7 @@ body.cam #fab{bottom:calc(40% + 16px)}
 <div id="cam"><canvas id="cv"></canvas></div>
 <div id="top" hidden>
   <div class="row"><input id="q" placeholder="目的地（例：東京駅）" enterkeyhint="search"><button id="sbtn">検索</button></div>
+  <div class="row"><button id="gsearch" class="g" style="flex:1;font-size:13px">Googleマップで探す</button><button id="paste" class="g" style="flex:1;font-size:13px">共有した内容を貼り付け</button></div>
   <div id="results"></div>
   <div id="info" hidden></div>
   <div id="msg"></div>
@@ -133,21 +134,92 @@ function startGeo(){
 }
 
 /* ---------- search & route ---------- */
-function search(){
-  var q=$('q').value.trim();if(!q)return;
-  var box=$('results');box.textContent='検索中…';
-  var vb=pos?'&viewbox='+(pos[1]-0.3)+','+(pos[0]+0.3)+','+(pos[1]+0.3)+','+(pos[0]-0.3):'';
-  fetch('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&accept-language=ja&q='+encodeURIComponent(q)+vb)
-  .then(function(r){return r.json()}).then(function(list){
-    box.textContent='';
-    if(!list.length){box.textContent='見つかりませんでした。別の言葉で試してください。';return}
-    list.forEach(function(it){
-      var b=document.createElement('button');b.textContent=it.display_name;
-      b.onclick=function(){box.textContent='';$('q').blur();routeTo({lat:+it.lat,lon:+it.lon,name:it.display_name})};
-      box.appendChild(b);
-    });
-  }).catch(function(){box.textContent='検索に失敗しました。通信状況を確認してください。'});
+var seq=0;
+function tmo(url,ms){
+  var c=new AbortController(),t=setTimeout(function(){c.abort()},ms);
+  return fetch(url,{signal:c.signal}).then(function(r){clearTimeout(t);if(!r.ok)throw 0;return r.json()}).catch(function(){clearTimeout(t);return null});
 }
+function inJapan(q){return pos&&pos[0]>20&&pos[0]<46&&pos[1]>122&&pos[1]<154}
+function searchAll(q){
+  var enc=encodeURIComponent(q),jp=inJapan()||/[\u3040-\u30ff\u4e00-\u9fff]/.test(q),okCount=0,jobs=[];
+  var vb=pos?'&viewbox='+(pos[1]-0.3)+','+(pos[0]+0.3)+','+(pos[1]+0.3)+','+(pos[0]-0.3):'';
+  if(jp)jobs.push(tmo('https://msearch.gsi.go.jp/address-search/AddressSearch?q='+enc,8000).then(function(j){
+    if(j===null)return [];okCount++;
+    return j.slice(0,5).filter(function(f){return f.geometry&&f.properties}).map(function(f){return {name:f.properties.title,lat:f.geometry.coordinates[1],lon:f.geometry.coordinates[0]}});
+  }));
+  jobs.push(tmo('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&accept-language=ja'+(jp?'&countrycodes=jp':'')+vb+'&q='+enc,8000).then(function(j){
+    if(j===null)return [];okCount++;
+    return j.map(function(it){return {name:it.display_name,lat:+it.lat,lon:+it.lon}});
+  }));
+  jobs.push(tmo('https://photon.komoot.io/api/?limit=5&q='+enc+(pos?'&lat='+pos[0]+'&lon='+pos[1]:''),8000).then(function(j){
+    if(j===null||!j.features)return [];okCount++;
+    return j.features.map(function(f){
+      var pr=f.properties||{},parts=[pr.name,pr.street&&(pr.street+(pr.housenumber||'')),pr.city||pr.town||pr.village||pr.county,pr.state].filter(Boolean);
+      return {name:parts.join(' '),lat:f.geometry.coordinates[1],lon:f.geometry.coordinates[0]};
+    });
+  }));
+  return Promise.all(jobs).then(function(lists){
+    var out=[],seen={};
+    lists.forEach(function(l){l.forEach(function(it){
+      if(!it.name||isNaN(it.lat)||isNaN(it.lon))return;
+      var k=Math.round(it.lat*2000)+','+Math.round(it.lon*2000);
+      if(seen[k])return;seen[k]=1;out.push(it);
+    })});
+    if(pos)out.forEach(function(it){it.d=dist(pos,[it.lat,it.lon])});
+    if(pos)out.sort(function(a,b){return a.d-b.d});
+    out=out.slice(0,8);out.net=okCount>0;return out;
+  });
+}
+function parseShared(text){
+  var t=text.replace(/　/g,' ').trim(),urls=t.match(/https?:\/\/\S+/g)||[],coord=null,name='';
+  var m=t.match(/^\(?\s*(-?\d{1,3}\.\d+)\s*[,，\s]\s*(-?\d{1,3}\.\d+)\s*\)?$/);
+  if(m)coord=[+m[1],+m[2]];
+  urls.forEach(function(u0){
+    if(coord)return;var u=u0,r;try{u=decodeURIComponent(u0)}catch(e){}
+    if(r=u.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/))coord=[+r[1],+r[2]];
+    else if(r=u.match(/[?&](?:q|query|ll|daddr|destination|coordinate)=(-?\d+\.\d+)[,\s]+(-?\d+\.\d+)/))coord=[+r[1],+r[2]];
+    else if(r=u.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/))coord=[+r[1],+r[2]];
+    if(coord&&(r=u.match(/\/maps\/place\/([^\/@?]+)/)))name=r[1].replace(/\+/g,' ');
+  });
+  var lines=t.split(/\r?\n/).map(function(l){return l.replace(/https?:\/\/\S+/g,'').trim()}).filter(Boolean);
+  var short=urls.some(function(u){return /maps\.app\.goo\.gl|goo\.gl\/maps|g\.co\/kgs/.test(u)});
+  return {coord:coord,name:name,lines:lines,short:short};
+}
+function runCandidates(c){
+  var i=0;
+  function next(){return searchAll(c[i]).then(function(r){if(r.length||!r.net||i>=c.length-1)return r;i++;return next()})}
+  return next();
+}
+function showResults(r){
+  var box=$('results');box.textContent='';
+  if(!r.length){box.textContent=r.net?'見つかりませんでした。駅名・施設名・住所で試してください（例：渋谷駅、東京都千代田区丸の内1-9）。':'通信できませんでした。電波の状況を確認して、もう一度お試しください。';return}
+  r.forEach(function(it){
+    var b=document.createElement('button');b.textContent=it.name+(it.d!=null?'　（'+fmt(it.d)+'）':'');
+    b.onclick=function(){seq++;box.textContent='';$('q').blur();routeTo({lat:it.lat,lon:it.lon,name:it.name})};
+    box.appendChild(b);
+  });
+}
+function handleShared(text){
+  var p=parseShared(text),box=$('results'),my=++seq;
+  if(p.coord){
+    $('q').value=p.name||(p.coord[0].toFixed(5)+', '+p.coord[1].toFixed(5));
+    box.textContent='';routeTo({lat:p.coord[0],lon:p.coord[1],name:p.name||'共有された場所'});return;
+  }
+  var c=[];
+  if(p.lines.length){
+    var one=p.lines[0],rest=p.lines.slice(1).join(' ');
+    if(rest)c.push(one+' '+rest);
+    if(p.lines[1])c.push(p.lines[1]);
+    c.push(one);
+    if(p.lines.length===1&&/\s/.test(one))c.push(one.replace(/\s+/g,''));
+    $('q').value=one;
+  }
+  c=c.filter(function(x,i){return x&&c.indexOf(x)===i});
+  if(!c.length){box.textContent=p.short?'短縮リンクだけでは場所を読み取れません。共有画面で場所の名前も一緒にコピーするか、地図でピンを立てて、表示される座標をコピーしてください。':'場所を読み取れませんでした。';return}
+  box.textContent='検索中…';
+  runCandidates(c).then(function(r){if(my!==seq)return;showResults(r)});
+}
+function search(){var q=$('q').value;if(q.trim())handleShared(q)}
 function routeTo(d){
   dest=d;
   if(!pos){pending=d;msg.textContent='現在地を取得中です…';return}
@@ -202,6 +274,22 @@ setInterval(updateNav,2000);
 
 /* ---------- UI ---------- */
 $('sbtn').onclick=search;
+$('gsearch').onclick=function(){
+  var q=$('q').value.trim();
+  window.open(q?'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(q):'https://www.google.com/maps','_blank');
+};
+$('paste').onclick=function(){
+  var box=$('results');
+  if(navigator.clipboard&&navigator.clipboard.readText){
+    navigator.clipboard.readText().then(function(t){
+      if(t&&t.trim())handleShared(t);else box.textContent='コピーした内容がありません。Googleマップで場所を「共有」→「コピー」してから押してください。';
+    }).catch(function(){box.textContent='貼り付けを許可できませんでした。上の入力欄を長押しして「ペースト」してください。'});
+  }else box.textContent='この端末では自動で貼り付けできません。上の入力欄を長押しして「ペースト」してください。';
+};
+$('q').addEventListener('paste',function(e){
+  var t=(e.clipboardData||window.clipboardData).getData('text');
+  if(t&&(/\n|https?:\/\//.test(t))){e.preventDefault();handleShared(t)}
+});
 $('q').addEventListener('keydown',function(e){if(e.key==='Enter')search()});
 $('endnav').onclick=clearRoute;
 $('here').onclick=function(){follow=true;if(pos)map.setView(pos,Math.max(map.getZoom(),17))};
