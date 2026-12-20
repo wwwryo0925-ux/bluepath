@@ -18,8 +18,9 @@ html,body{height:100%;margin:0;font-family:-apple-system,"Hiragino Sans",system-
 button{background:var(--accent);color:#fff;border:0;border-radius:10px;padding:11px 14px;font-size:14px;box-shadow:0 2px 8px rgba(0,0,0,.25)}
 button.sub{background:#555}
 button.g{background:#fff;color:#1a73e8}
-#results{display:flex;flex-direction:column;gap:4px}
-#results button{text-align:left;background:#fff;color:#111;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#results{display:flex;flex-direction:column;gap:4px;min-width:0}
+#results:not(:empty){background:rgba(255,255,255,.95);border-radius:10px;padding:8px 10px;color:#111;font-size:13px;line-height:1.5;overflow-wrap:anywhere;word-break:break-all;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+#results button{text-align:left;background:#f1f5fb;color:#111;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:none}
 #info{background:var(--panel);color:#fff;border-radius:12px;padding:10px 14px}
 #info b{font-size:20px;display:block}
 #info span{font-size:12px;opacity:.85}
@@ -44,7 +45,7 @@ body.cam #fab{bottom:calc(40% + 16px)}
 <div id="cam"><canvas id="cv"></canvas></div>
 <div id="top" hidden>
   <div class="row"><input id="q" placeholder="目的地（例：東京駅）" enterkeyhint="search"><button id="sbtn">検索</button></div>
-  <div class="row"><button id="gsearch" class="g" style="flex:1;font-size:13px">Googleマップで探す</button><button id="paste" class="g" style="flex:1;font-size:13px">共有した内容を貼り付け</button></div>
+  <div class="row"><button id="gsearch" class="g" style="flex:1;font-size:13px">Googleマップで探す</button><button id="paste" class="g" style="flex:1;font-size:13px">共有した内容を貼り付け</button><button id="pick" class="g" style="flex:1;font-size:13px">地図で選ぶ</button></div>
   <div id="results"></div>
   <div id="info" hidden></div>
   <div id="msg"></div>
@@ -215,7 +216,7 @@ function handleShared(text){
     $('q').value=one;
   }
   c=c.filter(function(x,i){return x&&c.indexOf(x)===i});
-  if(!c.length){box.textContent=p.short?'短縮リンクだけでは場所を読み取れません。共有画面で場所の名前も一緒にコピーするか、地図でピンを立てて、表示される座標をコピーしてください。':'場所を読み取れませんでした。';return}
+  if(!c.length){box.textContent=p.short?'短縮リンクだけでは場所を読み取れません。「地図で選ぶ」を押して、このアプリの地図で同じ場所をタップしてください。':'場所を読み取れませんでした。';return}
   box.textContent='検索中…';
   runCandidates(c).then(function(r){if(my!==seq)return;showResults(r)});
 }
@@ -278,12 +279,32 @@ $('gsearch').onclick=function(){
   var q=$('q').value.trim();
   window.open(q?'https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(q):'https://www.google.com/maps','_blank');
 };
+var pickMode=false,pickMark=null;
+$('pick').onclick=function(){
+  pickMode=!pickMode;this.textContent=pickMode?'選ぶのをやめる':'地図で選ぶ';
+  if(!pickMode&&pickMark){map.removeLayer(pickMark);pickMark=null}
+  $('results').textContent=pickMode?'目的地にしたい場所を、下の地図でタップしてください。地図は拡大して合わせると正確です。':'';
+};
+map.on('click',function(e){
+  if(!pickMode)return;
+  follow=false;
+  if(pickMark)map.removeLayer(pickMark);
+  pickMark=L.marker(e.latlng,{icon:dstIcon,interactive:false}).addTo(map);
+  var box=$('results');box.textContent='';
+  var b=document.createElement('button');b.textContent='ここへ案内する';
+  b.onclick=function(){
+    pickMode=false;$('pick').textContent='地図で選ぶ';
+    if(pickMark){map.removeLayer(pickMark);pickMark=null}
+    box.textContent='';routeTo({lat:e.latlng.lat,lon:e.latlng.lng,name:'地図で選んだ場所'});
+  };
+  box.appendChild(b);
+});
 $('paste').onclick=function(){
   var box=$('results');
   if(navigator.clipboard&&navigator.clipboard.readText){
     navigator.clipboard.readText().then(function(t){
       if(t&&t.trim())handleShared(t);else box.textContent='コピーした内容がありません。Googleマップで場所を「共有」→「コピー」してから押してください。';
-    }).catch(function(){box.textContent='貼り付けを許可できませんでした。上の入力欄を長押しして「ペースト」してください。'});
+    }).catch(function(){box.textContent='貼り付けが許可されませんでした。「ペースト」という表示が出たら押してください。出ないときは、上の入力欄を長押しして「ペースト」を選んでください。'});
   }else box.textContent='この端末では自動で貼り付けできません。上の入力欄を長押しして「ペースト」してください。';
 };
 $('q').addEventListener('paste',function(e){
